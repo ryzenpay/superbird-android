@@ -3,6 +3,16 @@
 Drop any Android 9 (32-bit ARM / `armeabi-v7a` or architecture-independent) `.apk` files into this
 folder. Git ignores `*.apk` files placed here.
 
+## Updating APKs automatically
+
+List F-Droid package IDs or direct APK URLs in `apks/sources.json`, then run:
+
+```sh
+python3 apks/update-apks.py                  # download/update all APKs in sources.json
+python3 apks/update-apks.py --bake           # update APKs and bake into work/system.raw
+python3 apks/update-apks.py --bake --terbium # update, bake, and repack the Terbium zip
+```
+
 ## Ways to install APKs
 
 1. **Bundled into the image (before building):**

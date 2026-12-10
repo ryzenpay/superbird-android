@@ -1,0 +1,9 @@
+{
+  "fdroid": [
+    "com.fr3ts0n.ecu.gui.androbd",
+    "news.androidtv.launchonboot"
+  ],
+  "urls": {
+    "nbtapps.apk": "https://catalogue.nbtapps.com/v1/app/nbtapps.apk"
+  }
+}
