@@ -54,8 +54,11 @@ public class ManagerActivity extends Activity {
     private static final String TAG = "CptManager";
     // One knob detent moves the focus by one item, as on the home screen.
     private static final long KNOB_GAP_MS = 180;
-    // The key of the Clean up row.
+    // The key of the Clean up and Install APK rows.
     private static final String CLEANUP = "#cleanup";
+    private static final String INSTALL = "#install";
+    private static final String RESCAN = "#rescan";
+    private static final String APK_PREFIX = "#apk:";
 
     // Layout.
     private static final int MARGIN = 24;
@@ -90,8 +93,15 @@ public class ManagerActivity extends Activity {
 
     private Jobs mJobs;
     private List<Apps.App> mApps = new ArrayList<>();
+    private List<Apks.Item> mApks = new ArrayList<>();
     private Map<String, Apps.Sizes> mSizes;
     private int mLoadId;
+    private int mScanId;
+    private boolean mInstallMode;
+    private boolean mScanningApks;
+    private String mInstallingPath;
+    private String mInstallNote;
+    private boolean mInstallNoteWarn;
     private String mCleanupText;
     private String mListNote;
 
@@ -174,6 +184,12 @@ public class ManagerActivity extends Activity {
     public void onBackPressed() {
         if (mDetail != null) {
             showList();
+        } else if (mInstallMode) {
+            mInstallMode = false;
+            mInstallNote = null;
+            mListFocus = INSTALL;
+            reload();
+            rebuild();
         } else {
             finish();
         }
@@ -270,12 +286,18 @@ public class ManagerActivity extends Activity {
         mList.removeAllViews();
         mRows.clear();
         mRowKeys.clear();
+        if (mInstallMode) {
+            rebuildInstallList();
+            return;
+        }
         long cache = cacheTotal();
         String sub = mCleanupText != null ? mCleanupText
                 : cache < 0 ? getString(R.string.cleanup_measuring)
                 : getString(R.string.cleanup_size, size(cache));
         row(CLEANUP, getString(R.string.cleanup), sub, mListNote != null ? mListNote : "",
                 mListNote != null ? ACCENT_LIGHT : TEXT_MUTED);
+        row(INSTALL, getString(R.string.install_apk), getString(R.string.install_apk_sub), "",
+                TEXT_MUTED);
         // Installed apps first, then the apps of the image, each with a title.
         for (int pass = 0; pass < 2; pass++) {
             boolean title = false;
@@ -344,9 +366,104 @@ public class ManagerActivity extends Activity {
         mRowKeys.add(key);
     }
 
+    private void rebuildInstallList() {
+        String scanSub = mScanningApks ? getString(R.string.install_scanning)
+                : mInstallNote != null ? mInstallNote
+                : getString(R.string.install_scan_sub);
+        row(RESCAN, getString(R.string.install_scan), scanSub, "",
+                mInstallNoteWarn ? WARN : ACCENT_LIGHT);
+        if (!mScanningApks && mApks.isEmpty()) {
+            section(getString(R.string.install_empty));
+        } else if (!mApks.isEmpty()) {
+            section(getString(R.string.install_section));
+            for (Apks.Item item : mApks) {
+                String path = item.file.getAbsolutePath();
+                StringBuilder sub = new StringBuilder(item.file.getName());
+                if (item.versionName != null && !item.versionName.isEmpty()) {
+                    sub.append(" · ").append(item.versionName);
+                }
+                sub.append(" · ").append(item.source);
+                boolean installing = path.equals(mInstallingPath);
+                String right = installing ? getString(R.string.install_running) : size(item.bytes);
+                row(APK_PREFIX + path, item.label, sub.toString(), right,
+                        installing ? ACCENT_LIGHT : TEXT_MUTED);
+            }
+        }
+        int i = mRowKeys.indexOf(mListFocus);
+        setFocus(i >= 0 ? i : 0);
+    }
+
+    private void openInstallScreen() {
+        mInstallMode = true;
+        mInstallNote = null;
+        mInstallNoteWarn = false;
+        mListFocus = RESCAN;
+        scanApks();
+    }
+
+    private void scanApks() {
+        int id = ++mScanId;
+        mScanningApks = true;
+        rebuild();
+        mLoader.execute(() -> {
+            List<Apks.Item> found = Apks.scan(this);
+            mMain.post(() -> {
+                if (id != mScanId || isDestroyed()) {
+                    return;
+                }
+                mScanningApks = false;
+                mApks = found;
+                if (mInstallMode) {
+                    rebuild();
+                }
+            });
+        });
+    }
+
+    private void installApk(String path) {
+        Apks.Item target = null;
+        for (Apks.Item item : mApks) {
+            if (item.file.getAbsolutePath().equals(path)) {
+                target = item;
+                break;
+            }
+        }
+        if (target == null) {
+            return;
+        }
+        final Apks.Item chosen = target;
+        mInstallingPath = path;
+        mInstallNote = getString(R.string.install_running);
+        mInstallNoteWarn = false;
+        boolean started = mJobs.install(chosen.file, (ok, error) -> {
+            mInstallingPath = null;
+            mInstallNote = ok ? getString(R.string.install_done, chosen.label)
+                    : getString(R.string.failed, String.valueOf(error));
+            mInstallNoteWarn = !ok;
+            reload();
+            if (mInstallMode) {
+                rebuild();
+            }
+        });
+        if (!started) {
+            mInstallingPath = null;
+            mInstallNote = getString(R.string.busy);
+            mInstallNoteWarn = true;
+        }
+        rebuild();
+    }
+
     private void press(String key) {
         if (CLEANUP.equals(key)) {
             cleanup();
+        } else if (INSTALL.equals(key)) {
+            openInstallScreen();
+        } else if (RESCAN.equals(key)) {
+            mInstallNote = null;
+            mInstallNoteWarn = false;
+            scanApks();
+        } else if (key.startsWith(APK_PREFIX)) {
+            installApk(key.substring(APK_PREFIX.length()));
         } else {
             showDetail(key);
         }

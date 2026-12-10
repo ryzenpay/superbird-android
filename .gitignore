@@ -11,5 +11,7 @@ device/spotify/superbird/adb_keys.pub
 .tools/
 .cache/
 work/
+# User-dropped APKs to bundle at build time or install over ADB (apks/README.md).
+apks/*.apk
 __pycache__/
 .DS_Store

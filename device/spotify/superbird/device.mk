@@ -38,7 +38,14 @@ PRODUCT_PACKAGES += \
     MediaProvider
 
 PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/permissions/default-permissions-thingpod.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default-permissions/default-permissions-thingpod.xml
+    $(LOCAL_PATH)/permissions/default-permissions-thingpod.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default-permissions/default-permissions-thingpod.xml \
+    $(LOCAL_PATH)/permissions/default-permissions-manager.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default-permissions/default-permissions-manager.xml
+
+# Extra APKs dropped into apks/ before the build (aosp-prepare.sh -> superbird-apks/).
+# Copied to /vendor/preinstall/; CptManager installs them automatically on first boot.
+SUPERBIRD_APKS_DIR := device/spotify/superbird-apks
+PRODUCT_COPY_FILES += \
+    $(foreach f,$(wildcard $(SUPERBIRD_APKS_DIR)/*.apk),$(f):$(TARGET_COPY_OUT_VENDOR)/preinstall/$(notdir $(f)))
 
 # Trusted installer apps (docs/apps.md; patches/aosp/frameworks/base/0003-* and
 # packages/apps/PackageInstaller/0001-*): they install and remove apps without a prompt.

@@ -4,6 +4,8 @@
 """superbird-android flash tool for the Spotify Car Thing (docs/release.md).
 
   python3 flash.py install           install superbird-android, or update it
+  python3 flash.py terbium           make a zip to flash with https://terbium.app/ (Windows/macOS/Linux)
+  python3 flash.py install-apks      install all .apk files from apks/ onto the Car Thing over ADB
   python3 flash.py restore BACKUP    remove superbird-android: write system_b and the boot command back
   python3 flash.py prepare           only make the image (no device)
   python3 flash.py check             read the Car Thing's state, write nothing
@@ -54,6 +56,7 @@ import time
 # No __pycache__ folders in the release folder (blobs.py, superbird-tool's modules).
 sys.dont_write_bytecode = True
 import urllib.request
+import zipfile
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1077,6 +1080,143 @@ def cmd_prepare(args):
     prepare(args.images)
 
 
+def terbium_meta(version, name=PRODUCT, restore=False):
+    """Build a Terbium (https://terbium.app/) metadataVersion 2 manifest."""
+    env_lba = ENV_OFFSET // SECTOR
+    env_sectors = ENV_SIZE // SECTOR
+    env_addr = '0x08000000'
+    if restore:
+        env_cmds = [
+            'mmc dev 1 0',
+            f'mmc read {env_addr} 0x{env_lba:x} 0x{env_sectors:x}',
+            f'env import -d -c {env_addr} 0x{ENV_SIZE:x}',
+            'setenv cpt_boot',
+            f'setenv bootcmd "{BOOTCMD_STOCK}"',
+            f'env export -c -s 0x{ENV_SIZE:x} {env_addr}',
+            f'mmc write {env_addr} 0x{env_lba:x} 0x{env_sectors:x}',
+        ]
+        steps = [{'type': 'log', 'value': f'Restoring stock U-Boot boot command (removing {name} boot entry)...'}]
+        steps.extend({'type': 'bulkcmd', 'value': c} for c in env_cmds)
+        steps.append({'type': 'log', 'value': 'Done! The Car Thing will boot the stock software in slot A again.'})
+        return {
+            'name': f'{name} restore stock',
+            'version': '1.0.0',
+            'description': f'Restores the stock Spotify Car Thing U-Boot bootcmd (removes {name} from boot).',
+            'metadataVersion': 2,
+            'steps': steps,
+        }
+
+    system_b_lba = SYSTEM_B[0] // SECTOR
+    boot_area_lba = (SYSTEM_B[0] + BOOT_AREA_OFFSET) // SECTOR
+    env_cmds = [
+        'mmc dev 1 0',
+        f'mmc read {env_addr} 0x{env_lba:x} 0x{env_sectors:x}',
+        f'env import -d -c {env_addr} 0x{ENV_SIZE:x}',
+        f'setenv cpt_boot "{CPT_BOOT}"',
+        f'setenv bootcmd "{BOOTCMD}"',
+        f'env export -c -s 0x{ENV_SIZE:x} {env_addr}',
+        f'mmc write {env_addr} 0x{env_lba:x} 0x{env_sectors:x}',
+    ]
+    for c in env_cmds:
+        if len(c) > BULKCMD_MAX or '$' in c:
+            stop(f'internal error: invalid U-Boot bulkcmd: {c}')
+    steps = [
+        {
+            'type': 'log',
+            'value': f'Installing {name} {version} into slot B (system_b). Stock software in slot A stays intact.',
+        },
+        {
+            'type': 'writeUserArea',
+            'value': {'lba': system_b_lba, 'data': {'filePath': 'system.raw'}, 'sparse': True},
+        },
+        {
+            'type': 'writeUserArea',
+            'value': {'lba': boot_area_lba, 'data': {'filePath': 'boot-area.img'}, 'sparse': False},
+        },
+        {
+            'type': 'log',
+            'value': 'Updating U-Boot boot command (hold preset 1 at power-on to boot stock)...',
+        },
+    ]
+    steps.extend({'type': 'bulkcmd', 'value': c} for c in env_cmds)
+    steps.append({
+        'type': 'log',
+        'value': f'Done! Disconnect the Car Thing and connect it through your USB-C hub to start {name}.',
+    })
+    return {
+        'name': name,
+        'version': version,
+        'description': (f'{name} {version} (Android 9 Go) for the Spotify Car Thing. '
+                        'Installs into stock slot B (system_b); hold preset 1 at power-on for stock.'),
+        'metadataVersion': 2,
+        'steps': steps,
+    }
+
+
+def cmd_terbium(args):
+    if args.restore:
+        out_zip = args.out or (HERE / f'{PRODUCT.lower()}-restore-stock-terbium.zip')
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+        meta = terbium_meta('1.0.0', restore=True)
+        with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
+        say(f'DONE: wrote {out_zip}')
+        say('Open https://terbium.app/ in Chrome/Edge, select this zip, and flash to restore stock boot.')
+        return
+
+    say('== 1. Image: download the files that this folder does not contain, and make work/system.raw')
+    system_raw, manifest = prepare(args.images)
+    boot_area = args.images / 'boot-area.img'
+    version = manifest.get('version', 'dev')
+    name = manifest.get('name', PRODUCT)
+    out_zip = args.out or (HERE / f'{name.lower()}-{version}-terbium.zip')
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    say(f'== 2. Pack Terbium zip: {out_zip}')
+    meta = terbium_meta(version, name=name)
+    tmp_zip = out_zip.with_suffix(out_zip.suffix + '.part')
+    try:
+        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+            zf.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
+            zf.write(system_raw, arcname='system.raw')
+            zf.write(boot_area, arcname='boot-area.img')
+        tmp_zip.replace(out_zip)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+    say()
+    say(f'DONE: {out_zip}')
+    say('To flash with Terbium (works on Windows, macOS, and Linux):')
+    say('  1. Put the Car Thing in mask-ROM mode: hold presets 1 and 4 while connecting it to the computer.')
+    say('  2. Open https://terbium.app/ in Chrome or Edge, connect the device, and choose this zip.')
+    say('  3. After flashing, unplug and connect through your USB-C hub (hold preset 1 for stock).')
+
+
+def cmd_install_apks(args):
+    apk_dir = args.apks.resolve()
+    if not apk_dir.is_dir():
+        stop(f'APK folder not found: {apk_dir}')
+    apks = sorted(p for p in apk_dir.iterdir() if p.is_file() and p.suffix.lower() == '.apk')
+    if not apks:
+        stop(f'no .apk files found in {apk_dir}')
+    adb = shutil.which('adb')
+    if not adb:
+        stop('adb not found in PATH. Install Android platform-tools and try again.')
+    if args.host:
+        target = args.host if ':' in args.host else f'{args.host}:5555'
+        say(f'== Connecting to {target}')
+        subprocess.run([adb, 'connect', target], check=True)
+    adb_cmd = [adb] + (['-s', args.serial] if args.serial else [])
+    failed = []
+    for i, apk in enumerate(apks, 1):
+        say(f'== [{i}/{len(apks)}] Installing {apk.name}')
+        r = subprocess.run(adb_cmd + ['install', '-r', str(apk)])
+        if r.returncode != 0:
+            failed.append(apk.name)
+    if failed:
+        stop('failed to install: ' + ', '.join(failed))
+    say(f'DONE: installed {len(apks)} APK(s).')
+
+
 def cmd_check(args):
     sbd = load_tools()
     dev, trusted, entries = connect(sbd)
@@ -1437,18 +1577,29 @@ def main():
     p.add_argument('--backup', action='store_true', help='update: back up system_b first')
     p = sub.add_parser('restore', help='write the stock boot command and system_b back')
     p.add_argument('backup', help='backup folder of the first install (backups/...)')
+    p = sub.add_parser('terbium', help='make a zip to flash with https://terbium.app/ (Windows/macOS/Linux)')
+    p.add_argument('--out', type=Path, help='output zip path (default: <name>-<version>-terbium.zip)')
+    p.add_argument('--restore', action='store_true',
+                   help='make a restore-to-stock Terbium zip (restores stock bootcmd)')
+    p = sub.add_parser('install-apks', help='install all .apk files from apks/ over ADB')
+    p.add_argument('--apks', type=Path, default=HERE / 'apks',
+                   help='folder with .apk files (default: apks/)')
+    p.add_argument('--host', help='Car Thing IP address for ADB over TCP (port 5555)')
+    p.add_argument('--serial', help='adb device serial (optional)')
     sub.add_parser('prepare', help='only make the image, no device')
     sub.add_parser('check', help="read the Car Thing's state, write nothing")
     sub.add_parser('diag', help='collect a diagnostic folder (diag/), write nothing')
     args = parser.parse_args()
-    if sys.platform not in ('darwin', 'linux'):
-        stop('this tool runs on macOS and Linux only. Windows is not supported: use a Mac or a Linux '
-             'computer.')
+    usb_commands = {'install', 'restore', 'check', 'diag'}
+    if args.command in usb_commands and sys.platform not in ('darwin', 'linux'):
+        stop('this command runs on macOS and Linux only. On Windows, run '
+             '"python3 flash.py terbium" and flash the resulting zip with https://terbium.app/.')
     args.images = args.images.resolve()
     HERE_IMAGES = args.images
-    if args.command != 'prepare':
+    if args.command in usb_commands:
         bootstrap()
     {'install': cmd_install, 'restore': cmd_restore, 'prepare': cmd_prepare,
+     'terbium': cmd_terbium, 'install-apks': cmd_install_apks,
      'check': cmd_check, 'diag': cmd_diag}[args.command](args)
 
 

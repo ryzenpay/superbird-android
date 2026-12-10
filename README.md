@@ -75,6 +75,42 @@ For a USB mode, connect the Car Thing directly to the computer, not through the 
 6. When the tool says DONE: disconnect the Car Thing, and connect it to the hub with the
    charger. superbird-android starts in about 1 minute (the first start takes longer).
 
+## Install with Terbium (https://terbium.app/)
+
+You can also flash superbird-android in Chrome or Edge on **Windows, macOS, or Linux** using
+[Terbium](https://terbium.app/) (no libusb or native USB flasher needed):
+
+1. Build a Terbium zip on your computer (this downloads and patches the Mali driver and video
+   decoder firmware into `system.raw` locally, and generates `meta.json`):
+   - From a downloaded release folder: `python3 flash.py terbium`
+   - From a local build: `python3 scripts/make-terbium.py --version <version>` (or pass `--terbium`
+     to `scripts/make-release.py`).
+2. Put the Car Thing in mask-ROM mode: hold presets 1 and 4 while connecting it directly to the
+   computer, and release after about 3 seconds.
+3. Open [https://terbium.app/](https://terbium.app/) in Chrome or Edge, connect the Car Thing,
+   select the generated `superbird-android-<version>-terbium.zip`, and flash.
+4. Disconnect the Car Thing and connect it through your USB-C hub with the charger. Hold preset 1
+   at power-on to boot the stock software at any time. To restore the stock boot command with
+   Terbium, generate a restore zip with `python3 flash.py terbium --restore` (or
+   `python3 scripts/make-terbium.py --restore-only`).
+
+> **Note:** Your Car Thing must be running the stock bootloader and partition table (slot A). If
+> you previously flashed a GPT firmware (such as Nocturne 4 or Mira), restore stock first in
+> Terbium before flashing superbird-android.
+
+## Installing extra APKs
+
+- **Drop folder before building (`apks/`):** Drop 32-bit ARM (`armeabi-v7a`) `.apk` files into
+  `apks/` before running `scripts/build-image.sh`. They are bundled into `/vendor/preinstall/` and
+  installed automatically on first boot by the App manager.
+- **On the device after flashing (no computer needed):** Copy `.apk` files onto a USB flash drive
+  (root or `apks/` folder) and plug it into your Car Thing's USB-C hub, or place them in
+  `/sdcard/apks/` or `/sdcard/Download/`. Open **App manager → Install APK** to install them with
+  the knob or touch.
+- **Over ADB after flashing:** Drop `.apk` files into `apks/` and run
+  `python3 scripts/install-apks.py --host <car-thing-ip>` (or `python3 flash.py install-apks` in a
+  release folder).
+
 ## Update
 
 1. Disconnect the Car Thing. Hold preset 4, connect it directly to the computer, and release

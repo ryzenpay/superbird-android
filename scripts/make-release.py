@@ -257,6 +257,8 @@ def main():
                         help='allow a ramdisk with a developer ADB key (a private release, do not publish)')
     parser.add_argument('--extra', type=Path, nargs='*', default=[],
                         help='more files for the folder (kernel-source.tar.xz, DiPlay source zip)')
+    parser.add_argument('--terbium', action='store_true',
+                        help='also write a local Terbium zip (https://terbium.app/) next to the release folder')
     args = parser.parse_args()
 
     system_raw = args.build / 'system.raw'
@@ -280,6 +282,18 @@ def main():
         shutil.copyfile(system_raw, work)
         flash.add_files(work, blobs_json['files'], args.out / '.cache')
         final_sha256 = flash.sha256_file(work)
+        if args.terbium:
+            print('== Terbium zip')
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('make_terbium', REPO / 'scripts/make-terbium.py')
+            mt = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mt)
+            tzip = args.out / f'{NAME}-{args.version}-terbium.zip'
+            mt.write_terbium_zip(tzip, work, boot_area, args.version, name=TITLE)
+            rzip = args.out / f'{NAME}-restore-stock-terbium.zip'
+            mt.write_restore_zip(rzip, name=TITLE)
+            print(f'terbium zip: {tzip}')
+            print(f'terbium restore zip: {rzip}')
 
     print('== pack')
     packed = folder / 'system.raw.xz'
@@ -303,6 +317,10 @@ def main():
     (folder / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
     for f in ('flash.py', 'blobs.py'):
         shutil.copy2(REPO / 'scripts' / f, folder / f)
+    apks_readme = REPO / 'apks' / 'README.md'
+    if apks_readme.exists():
+        (folder / 'apks').mkdir(exist_ok=True)
+        shutil.copy2(apks_readme, folder / 'apks' / 'README.md')
     for f in args.extra:
         shutil.copy2(f, folder / f.name)
     licenses = args.licenses.read_text().strip() if args.licenses.exists() else 'See the repository.'
@@ -327,7 +345,8 @@ def main():
                                                     downloads=downloads, apps=apps,
                                                     diplay_update=diplay_update, thanks=thanks,
                                                     status=status, tested_short=tested_short))
-    sums = ''.join(f'{flash.sha256_file(p)}  {p.name}\n' for p in sorted(folder.iterdir()))
+    sums = ''.join(f'{flash.sha256_file(p)}  {p.name}\n'
+                   for p in sorted(folder.iterdir()) if p.is_file())
     (folder / 'SHA256SUMS').write_text(sums)
     print(sums)
     print(f'release: {folder}')

@@ -50,6 +50,8 @@ apps (`INTERNAL_DELETE_CACHE_FILES`), and it uses the hidden APIs that Settings 
 |---|---|---|
 | Top line | free storage of `/data`, and free RAM | `StatFs`, `ActivityManager.getMemoryInfo` |
 | Clean up | clears the caches of all installed apps (also the apps that the list does not show) | `PackageManager.deleteApplicationCacheFiles` |
+| Install APK | scans mounted USB drives (root and `apks/`), `/sdcard/apks/`, `/sdcard/Download/`, and `/vendor/preinstall/`, and installs selected `.apk` files without prompts | `StorageManager`, `PackageInstaller.Session` |
+| Boot preinstall | on `BOOT_COMPLETED`, installs any `.apk` files bundled from the repo's `apks/` drop folder into `/vendor/preinstall/` (once per file/version) | `BootInstallReceiver`, `PackageInstaller.Session` |
 | List | the apps from outside the image, the updated apps of the image, and the apps of the image with a launcher entry; for each its storage, or its memory when it runs | `StorageStatsManager`, `ActivityManager.getProcessMemoryInfo` (PSS) |
 | Open | starts the app | launch intent (also TV apps) |
 | Stop | stops the app (second press) | `ActivityManager.forceStopPackage` |

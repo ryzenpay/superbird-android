@@ -51,6 +51,8 @@ Windows is not supported: the tool stops at the start. Use a Mac or a Linux comp
 | Command | What it does |
 |---|---|
 | `install` | first install from the stock software, or an update of PlayThing or superbird-android |
+| `terbium` | prepares the image and packs a `meta.json` v2 zip for [Terbium](https://terbium.app/) (Windows, macOS, Linux; `--restore` makes a restore-stock zip) |
+| `install-apks` | installs all `.apk` files in `apks/` onto the Car Thing over ADB (Windows, macOS, Linux) |
 | `restore BACKUP` | writes the stock boot command and the backed-up `system_b` back |
 | `check` | shows the partition table (each partition with offset and size), the env, and the eMMC size; writes nothing |
 | `diag` | makes a diagnostic folder `diag/<time>/`; writes nothing (see below) |

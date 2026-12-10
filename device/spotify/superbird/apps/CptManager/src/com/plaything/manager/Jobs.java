@@ -17,6 +17,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.io.File;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -140,6 +141,14 @@ final class Jobs {
             finish(done, false, e.getMessage());
         }
         return true;
+    }
+
+    /** Silently installs an APK file via PackageInstaller.Session. */
+    boolean install(File apk, Done done) {
+        return start(done, () -> {
+            Apks.Result res = Apks.installSync(mContext, apk);
+            finish(done, res.ok, res.error);
+        });
     }
 
     /** Clears the cache of each package in the list; reports the progress. */

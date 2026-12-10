@@ -71,5 +71,16 @@ done
 # The decoder firmware (Amlogic) is a placeholder; scripts/flash.py writes the real file.
 python3 "$REPO/scripts/blobs.py" placeholder video_ucode.bin device/spotify/superbird-media/video_ucode.bin
 
+echo "== extra APKs (apks/)"
+mkdir -p device/spotify/superbird-apks
+rm -f device/spotify/superbird-apks/*
+if [ -d "$REPO/apks" ]; then
+  for f in "$REPO/apks"/*.apk; do
+    [ -f "$f" ] || continue
+    cp "$f" device/spotify/superbird-apks/
+    echo "bundled APK: $(basename "$f")"
+  done
+fi
+
 echo "== patches"
 "$REPO/scripts/aosp-patches.sh"
