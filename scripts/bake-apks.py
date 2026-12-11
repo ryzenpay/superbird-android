@@ -3,12 +3,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Bake .apk files from apks/ directly into a prepared system.raw ext4 image (no AOSP rebuild).
 
-Each APK is placed at /app/<AppDir>/<AppDir>.apk (with any armeabi-v7a/armeabi native .so
-libraries extracted to /app/<AppDir>/lib/arm/) with uid/gid 0, standard modes (0755/0644), and
-the exact SELinux security.selinux xattr used by /app/Droidify so SELinux enforcing stays happy.
+Each compatible APK (Android 9 / API <= 28, 32-bit ARM or pure Java) is placed at
+/app/<AppDir>/<AppDir>.apk with uid/gid 0, standard modes (0755/0644), and the exact SELinux
+security.selinux xattr (u:object_r:system_file:s0) used by /app/Droidify.
 
-If --release is given, this script also updates manifest.json's final_sha256 so that
-`python3 flash.py install` and `python3 flash.py terbium` accept the baked work/system.raw.
+If an APK needs native library extraction (extractNativeLibs != false, or uncompressed .so libs
+are not 4096-byte page aligned), its 32-bit ARM (.so) libraries are extracted to
+/app/<AppDir>/lib/arm/.
+
+With --release:
+  - Preserves a clean work/system.base.raw (and base_final_sha256 in manifest.json) so every bake
+    starts from a spotless base image: deleted/upgraded APKs never leave orphans or dirty blocks,
+    Terbium zips stay small, and `flash.py prepare` stays repeatable.
+  - Updates manifest.json's final_sha256 so `flash.py install` and `flash.py terbium` accept the
+    baked work/system.raw.
 
 Requires e2fsprogs (macOS: `brew install e2fsprogs`; Linux: `e2fsprogs`).
 
@@ -68,8 +76,7 @@ def run_debugfs(debugfs, image, commands, write=False):
         cmd_file = tf.name
     try:
         argv = [debugfs] + (['-w'] if write else []) + ['-f', cmd_file, str(image)]
-        r = subprocess.run(argv, capture_output=True, text=True)
-        return r
+        return subprocess.run(argv, capture_output=True, text=True)
     finally:
         os.unlink(cmd_file)
 
@@ -80,29 +87,36 @@ def path_exists_in_ext4(debugfs, image, ext4_path):
     return 'Inode:' in r.stdout
 
 
-def extract_arm_libs(apk_path, dest_dir):
-    """Extract 32-bit ARM native libs (preferring armeabi-v7a over armeabi) if present."""
-    libs = {}
-    with zipfile.ZipFile(apk_path) as zf:
-        for abi in ('armeabi', 'armeabi-v7a'):
-            prefix = f'lib/{abi}/'
+def apk_arm_libs_aligned_stored(apk_path):
+    """True if all 32-bit ARM .so files in the APK are uncompressed and 4096-byte page aligned."""
+    with open(apk_path, 'rb') as f:
+        with zipfile.ZipFile(f) as zf:
+            found = False
             for info in zf.infolist():
-                if info.filename.startswith(prefix) and info.filename.endswith('.so'):
-                    so_name = Path(info.filename).name
-                    libs[so_name] = info.filename
-        extracted = []
-        for so_name, member in sorted(libs.items()):
-            out = dest_dir / so_name
-            with zf.open(member) as src, open(out, 'wb') as dst:
-                shutil.copyfileobj(src, dst)
-            extracted.append(out)
-    return extracted
+                if not info.filename.endswith('.so'):
+                    continue
+                if not (info.filename.startswith('lib/armeabi-v7a/') or
+                        info.filename.startswith('lib/armeabi/')):
+                    continue
+                found = True
+                if info.compress_type != zipfile.ZIP_STORED:
+                    return False
+                f.seek(info.header_offset)
+                hdr = f.read(30)
+                if len(hdr) < 30:
+                    return False
+                fnlen, exlen = struct.unpack_from('<HH', hdr, 26)
+                data_off = info.header_offset + 30 + fnlen + exlen
+                if data_off % 4096 != 0:
+                    return False
+            return found
 
 
 def inspect_apk(apk_path):
-    """Return (package, min_sdk, abis) from an APK's binary AndroidManifest.xml and lib/ entries."""
+    """Return dict(package, min_sdk, abis, extract_native_libs, arm_libs_direct) for an APK."""
     pkg = None
     min_sdk = None
+    extract_native_libs = True
     abis = set()
     with zipfile.ZipFile(apk_path) as zf:
         for info in zf.infolist():
@@ -155,8 +169,52 @@ def inspect_apk(apk_path):
                     pkg = strings[raw_i]
                 elif tag == 'uses-sdk' and aname == 'minSdkVersion':
                     min_sdk = vdata
+                elif tag == 'application' and aname == 'extractNativeLibs':
+                    extract_native_libs = (vdata != 0)
         off += csize
-    return pkg, min_sdk, abis
+    arm_direct = (not extract_native_libs) and apk_arm_libs_aligned_stored(apk_path)
+    return {
+        'package': pkg,
+        'min_sdk': min_sdk,
+        'abis': abis,
+        'extract_native_libs': extract_native_libs,
+        'arm_libs_direct': arm_direct,
+    }
+
+
+def check_apk_compatible(apk_path):
+    """Return (ok, reason, info_dict) for Android 9 (API 28) 32-bit ARM compatibility."""
+    try:
+        info = inspect_apk(apk_path)
+    except (zipfile.BadZipFile, KeyError, struct.error) as e:
+        return False, f'invalid APK ({e})', {}
+    min_sdk = info['min_sdk']
+    abis = info['abis']
+    if min_sdk is not None and min_sdk > ANDROID_SDK_LEVEL:
+        return False, (f'requires API {min_sdk}, but superbird-android is '
+                       f'Android 9 (API {ANDROID_SDK_LEVEL})'), info
+    if abis and not (abis & {'armeabi-v7a', 'armeabi'}):
+        return False, f'only has ABIs {sorted(abis)}, needs armeabi-v7a/armeabi (32-bit ARM)', info
+    return True, None, info
+
+
+def extract_arm_libs(apk_path, dest_dir):
+    """Extract 32-bit ARM native libs (preferring armeabi-v7a over armeabi) if present."""
+    libs = {}
+    with zipfile.ZipFile(apk_path) as zf:
+        for abi in ('armeabi', 'armeabi-v7a'):
+            prefix = f'lib/{abi}/'
+            for info in zf.infolist():
+                if info.filename.startswith(prefix) and info.filename.endswith('.so'):
+                    so_name = Path(info.filename).name
+                    libs[so_name] = info.filename
+        extracted = []
+        for so_name, member in sorted(libs.items()):
+            out = dest_dir / so_name
+            with zf.open(member) as src, open(out, 'wb') as dst:
+                shutil.copyfileobj(src, dst)
+            extracted.append(out)
+    return extracted
 
 
 def bake_apks(image, apk_dir):
@@ -165,23 +223,18 @@ def bake_apks(image, apk_dir):
 
     apks = sorted(p for p in apk_dir.iterdir() if p.is_file() and p.suffix.lower() == '.apk')
     if not apks:
-        sys.exit(f'no .apk files found in {apk_dir}')
+        print(f'== No .apk files in {apk_dir}; keeping base image as-is')
+        return 0
 
     # Validate Android 9 (API 28) + 32-bit ARM compatibility before modifying the image.
     compatible = []
     for apk in apks:
-        pkg, min_sdk, abis = inspect_apk(apk)
-        if min_sdk is not None and min_sdk > ANDROID_SDK_LEVEL:
-            print(f'WARNING: skipping {apk.name} ({pkg or "unknown"}): requires API {min_sdk}, '
-                  f'but superbird-android is Android 9 (API {ANDROID_SDK_LEVEL})')
+        ok, reason, info = check_apk_compatible(apk)
+        if not ok:
+            print(f'WARNING: skipping {apk.name} ({info.get("package") or "unknown"}): {reason}')
             continue
-        if abis and not (abis & {'armeabi-v7a', 'armeabi'}):
-            print(f'WARNING: skipping {apk.name} ({pkg or "unknown"}): only has ABIs {sorted(abis)}, '
-                  'needs armeabi-v7a/armeabi (32-bit ARM)')
-            continue
-        compatible.append(apk)
-    apks = compatible
-    if not apks:
+        compatible.append((apk, info))
+    if not compatible:
         sys.exit('no compatible Android 9 (API <= 28, 32-bit ARM) .apk files to bake')
 
     if not path_exists_in_ext4(debugfs, image, '/app'):
@@ -192,36 +245,49 @@ def bake_apks(image, apk_dir):
     if r.returncode != 0:
         sys.exit(f'e2fsck failed before baking:\n{r.stdout}\n{r.stderr}')
 
-    # Pre-remove existing target APKs first so their blocks are freed before writing larger updates.
-    rm_cmds = []
-    for apk in apks:
-        name = safe_app_name(apk)
-        apk_dst = f'/app/{name}/{name}.apk'
-        if path_exists_in_ext4(debugfs, image, apk_dst):
-            rm_cmds.append(f'rm {apk_dst}')
-    if rm_cmds:
-        run_debugfs(debugfs, image, rm_cmds, write=True)
-        subprocess.run([e2fsck, '-fy', str(image)], capture_output=True, text=True)
-
-    # Check free space in system.raw before writing (include 2 MiB headroom for metadata/xattrs).
-    stats = subprocess.run([debugfs, '-R', 'stats', str(image)], capture_output=True, text=True).stdout
-    m_fb = re.search(r'Free blocks:\s+(\d+)', stats)
-    m_bs = re.search(r'Block size:\s+(\d+)', stats)
-    if m_fb and m_bs:
-        free_bytes = int(m_fb.group(1)) * int(m_bs.group(1))
-        need_bytes = sum(a.stat().st_size for a in apks) + 2 * 1024 * 1024
-        if need_bytes > free_bytes:
-            sys.exit(f'not enough free space in {image.name}: APKs need ~{need_bytes / 1048576:.1f} MiB '
-                     f'(including metadata), but only {free_bytes / 1048576:.1f} MiB is free.')
-
-    verify_paths = []
+    # Pre-extract any native libs that need extraction so we know exact total space needed.
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        for apk in apks:
+        plan = []
+        extra_lib_bytes = 0
+        for apk, info in compatible:
             name = safe_app_name(apk)
+            libs = []
+            if info['abis'] and not info['arm_libs_direct']:
+                lib_dir = tmp / name
+                lib_dir.mkdir()
+                libs = extract_arm_libs(apk, lib_dir)
+                extra_lib_bytes += sum(so.stat().st_size for so in libs)
+            plan.append((apk, info, name, libs))
+
+        # Pre-remove existing target APKs first so their blocks are freed before writing updates.
+        rm_cmds = []
+        for _apk, _info, name, _libs in plan:
+            apk_dst = f'/app/{name}/{name}.apk'
+            if path_exists_in_ext4(debugfs, image, apk_dst):
+                rm_cmds.append(f'rm {apk_dst}')
+        if rm_cmds:
+            run_debugfs(debugfs, image, rm_cmds, write=True)
+            subprocess.run([e2fsck, '-fy', str(image)], capture_output=True, text=True)
+
+        # Check free space in system.raw before writing (include 2 MiB headroom for metadata/xattrs).
+        stats = subprocess.run([debugfs, '-R', 'stats', str(image)], capture_output=True, text=True).stdout
+        m_fb = re.search(r'Free blocks:\s+(\d+)', stats)
+        m_bs = re.search(r'Block size:\s+(\d+)', stats)
+        if m_fb and m_bs:
+            free_bytes = int(m_fb.group(1)) * int(m_bs.group(1))
+            need_bytes = sum(a.stat().st_size for a, _, _, _ in plan) + extra_lib_bytes + 2 * 1024 * 1024
+            if need_bytes > free_bytes:
+                sys.exit(f'not enough free space in {image.name}: APKs + libs need '
+                         f'~{need_bytes / 1048576:.1f} MiB (including metadata), '
+                         f'but only {free_bytes / 1048576:.1f} MiB is free.')
+
+        verify_paths = []
+        for apk, info, name, libs in plan:
             app_dir = f'/app/{name}'
             apk_dst = f'{app_dir}/{name}.apk'
-            print(f'== Baking {apk.name} -> {apk_dst}')
+            note = ' (extractNativeLibs=false, using in-APK libs)' if info['arm_libs_direct'] else ''
+            print(f'== Baking {apk.name} -> {apk_dst}{note}')
 
             cmds = []
             if not path_exists_in_ext4(debugfs, image, app_dir):
@@ -244,9 +310,6 @@ def bake_apks(image, apk_dir):
             ]
             verify_paths.append(apk_dst)
 
-            lib_dir = tmp / name
-            lib_dir.mkdir()
-            libs = extract_arm_libs(apk, lib_dir)
             if libs:
                 ext4_lib = f'{app_dir}/lib'
                 ext4_arm = f'{app_dir}/lib/arm'
@@ -275,7 +338,7 @@ def bake_apks(image, apk_dir):
                 print(f'   extracted {len(libs)} native lib(s) to {ext4_arm}/')
 
             res = run_debugfs(debugfs, image, cmds, write=True)
-            if res.returncode != 0 or 'EXT2_ET_' in res.stderr or 'No space left' in res.stderr:
+            if res.returncode != 0 or 'EXT2_ET_' in res.stderr or 'No space' in res.stderr:
                 sys.exit(f'debugfs failed for {apk.name}:\n{res.stdout}\n{res.stderr}')
 
     # Reclaim any EA blocks left over when replacing an existing file, then verify clean.
@@ -297,12 +360,49 @@ def bake_apks(image, apk_dir):
         sys.exit('SELinux xattr missing (likely out of free blocks in system.raw) for:\n  ' +
                  '\n  '.join(missing_xattr))
     print(f'== e2fsck -fn: clean; SELinux labels verified on {len(verify_paths)} path(s)')
+    return len(plan)
+
+
+def ensure_clean_base(rel, manifest):
+    """Ensure work/system.base.raw holds the clean unbaked release image, and return its path."""
+    work_dir = rel / 'work'
+    work_dir.mkdir(exist_ok=True)
+    base_img = work_dir / 'system.base.raw'
+    cur_img = work_dir / 'system.raw'
+    base_sha = manifest.get('base_final_sha256') or manifest.get('final_sha256')
+
+    if base_img.is_file() and sha256_file(base_img) == base_sha:
+        return base_img, base_sha
+
+    if cur_img.is_file() and sha256_file(cur_img) == base_sha:
+        print('== Saving clean base image -> work/system.base.raw')
+        shutil.copyfile(cur_img, base_img)
+        return base_img, base_sha
+
+    # Re-create clean base from system.raw.xz + blobs using scripts/flash.py prepare.
+    print('== Rebuilding clean base image (work/system.base.raw) from system.raw.xz')
+    sys.path.insert(0, str(REPO / 'scripts'))
+    sys.dont_write_bytecode = True
+    import flash  # noqa: E402
+    flash.HERE_IMAGES = rel
+    flash.WORK = work_dir
+    flash.CACHE = rel / '.cache'
+    # Temporarily restore original base_sha if manifest already had it.
+    if 'base_final_sha256' in manifest:
+        manifest['final_sha256'] = manifest['base_final_sha256']
+        (rel / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
+    if cur_img.is_file():
+        cur_img.unlink()
+    prepared, fresh_manifest = flash.prepare(rel)
+    base_sha = fresh_manifest['final_sha256']
+    shutil.copyfile(prepared, base_img)
+    return base_img, base_sha
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--release', type=Path,
-                        help='release folder (uses work/system.raw and updates manifest.json final_sha256)')
+                        help='release folder (bakes from work/system.base.raw -> work/system.raw and updates manifest.json)')
     parser.add_argument('--image', type=Path, help='path to system.raw (when not using --release)')
     parser.add_argument('--apks', type=Path, default=REPO / 'apks',
                         help='folder with .apk files to bake (default: apks/)')
@@ -314,18 +414,24 @@ def main():
 
     if args.release:
         rel = args.release.resolve()
-        image = rel / 'work' / 'system.raw'
         manifest_path = rel / 'manifest.json'
-        if not image.is_file():
-            sys.exit(f'{image} not found. Run "python3 flash.py prepare" in {rel} first.')
-        bake_apks(image, apk_dir)
-        new_sha = sha256_file(image)
-        if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text())
-            manifest['final_sha256'] = new_sha
-            manifest_path.write_text(json.dumps(manifest, indent=1) + '\n')
-            print(f'== Updated {manifest_path.name} final_sha256 -> {new_sha}')
-        print(f'DONE: baked APKs into {image}')
+        if not manifest_path.is_file():
+            sys.exit(f'{manifest_path} not found')
+        manifest = json.loads(manifest_path.read_text())
+        if 'base_final_sha256' not in manifest:
+            manifest['base_final_sha256'] = manifest['final_sha256']
+        base_img, base_sha = ensure_clean_base(rel, manifest)
+        manifest['base_final_sha256'] = base_sha
+
+        image = rel / 'work' / 'system.raw'
+        print('== Starting from clean work/system.base.raw')
+        shutil.copyfile(base_img, image)
+        count = bake_apks(image, apk_dir)
+        new_sha = sha256_file(image) if count else base_sha
+        manifest['final_sha256'] = new_sha
+        manifest_path.write_text(json.dumps(manifest, indent=1) + '\n')
+        print(f'== Updated {manifest_path.name} final_sha256 -> {new_sha}')
+        print(f'DONE: baked {count} APK(s) into {image}')
         return
 
     if not args.image:

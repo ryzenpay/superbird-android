@@ -3,17 +3,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Download or update the .apk files listed in apks/sources.json.
 
+Every downloaded or local APK is verified for Android 9 (API <= 28) and 32-bit ARM compatibility
+before replacing an existing file in apks/.
+
 Usage:
   python3 apks/update-apks.py
   python3 apks/update-apks.py --bake
   python3 apks/update-apks.py --bake --terbium
 
-Edit apks/sources.json to add or remove F-Droid package IDs or direct APK URLs.
+Edit apks/sources.json to add or remove F-Droid package IDs ("fdroid"), direct APK URLs ("urls"),
+or local build paths relative to the repo root ("local").
 """
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import urllib.request
@@ -23,6 +29,16 @@ APKS_DIR = Path(__file__).resolve().parent
 REPO = APKS_DIR.parent
 SOURCES = APKS_DIR / 'sources.json'
 USER_AGENT = 'superbird-android-apk-updater/1.0'
+
+
+def _load_bake_apks():
+    spec = importlib.util.spec_from_file_location('bake_apks', REPO / 'scripts' / 'bake-apks.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BAKE = _load_bake_apks()
 
 
 def sha256_file(path):
@@ -71,10 +87,20 @@ def update_fdroid(pkg):
         changed = False
     else:
         apk_url = f'https://f-droid.org/repo/{filename}'
-        print(f'  [download]   {filename} <- {apk_url}')
-        download_file(apk_url, dest)
-        changed = True
-    # Remove older versions of this F-Droid package in apks/.
+        tmp = APKS_DIR / (filename + '.new')
+        try:
+            print(f'  [download]   {filename} <- {apk_url}')
+            download_file(apk_url, tmp)
+            ok, reason, _info = BAKE.check_apk_compatible(tmp)
+            if not ok:
+                tmp.unlink(missing_ok=True)
+                print(f'  [skipped]    {filename}: {reason}')
+                return False
+            tmp.replace(dest)
+            changed = True
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
     for old in APKS_DIR.glob(f'{pkg}_*.apk'):
         if old != dest:
             print(f'  [remove old] {old.name}')
@@ -88,6 +114,11 @@ def update_url(filename, url):
     tmp = APKS_DIR / (filename + '.new')
     try:
         download_file(url, tmp)
+        ok, reason, _info = BAKE.check_apk_compatible(tmp)
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            print(f'  [skipped]    {filename}: {reason} (existing file kept)')
+            return False
         new_sha = sha256_file(tmp)
         if old_sha == new_sha:
             tmp.unlink()
@@ -102,6 +133,29 @@ def update_url(filename, url):
         raise
 
 
+def update_local(filename, rel_path):
+    src = Path(rel_path)
+    if not src.is_absolute():
+        src = REPO / src
+    if not src.is_file():
+        print(f'  [missing]    {filename} (local build not found at {rel_path})')
+        return False
+    ok, reason, _info = BAKE.check_apk_compatible(src)
+    if not ok:
+        print(f'  [skipped]    {filename}: {reason} (existing file kept)')
+        return False
+    dest = APKS_DIR / filename
+    old_sha = sha256_file(dest) if dest.is_file() else None
+    new_sha = sha256_file(src)
+    if old_sha == new_sha:
+        print(f'  [up-to-date] {filename} (local)')
+        return False
+    shutil.copyfile(src, dest)
+    status = 'updated' if old_sha else 'copied'
+    print(f'  [{status:10s}] {filename} <- {rel_path}')
+    return True
+
+
 def find_latest_release():
     rel_root = REPO / 'out' / 'release'
     if not rel_root.is_dir():
@@ -114,7 +168,7 @@ def find_latest_release():
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--sources', type=Path, default=SOURCES,
-                        help='JSON file listing F-Droid package IDs and direct URLs (default: apks/sources.json)')
+                        help='JSON file listing F-Droid IDs, URLs, and local paths (default: apks/sources.json)')
     parser.add_argument('--bake', action='store_true',
                         help='bake updated APKs into the release work/system.raw via scripts/bake-apks.py')
     parser.add_argument('--terbium', action='store_true',
@@ -138,6 +192,13 @@ def main():
         print('== Direct URL APKs')
         for filename, url in url_map.items():
             if update_url(filename, url):
+                any_changed = True
+
+    local_map = cfg.get('local', {})
+    if local_map:
+        print('== Local Build APKs')
+        for filename, rel_path in local_map.items():
+            if update_local(filename, rel_path):
                 any_changed = True
 
     if args.bake or args.terbium:

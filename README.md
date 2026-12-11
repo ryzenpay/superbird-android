@@ -75,6 +75,16 @@ For a USB mode, connect the Car Thing directly to the computer, not through the 
 6. When the tool says DONE: disconnect the Car Thing, and connect it to the hub with the
    charger. superbird-android starts in about 1 minute (the first start takes longer).
 
+## Quick setup (one command)
+
+To download the latest release, prepare the blobs, bake any `.apk` files in `apks/`, and build a
+ready-to-flash Terbium zip in one step:
+
+```sh
+python3 scripts/setup.py              # prepare, bake apks/, and pack Terbium zip
+python3 scripts/setup.py --install    # same, then launch flash.py install over USB
+```
+
 ## Install with Terbium (https://terbium.app/)
 
 You can also flash superbird-android in Chrome or Edge on **Windows, macOS, or Linux** using
@@ -110,6 +120,8 @@ You can also flash superbird-android in Chrome or Edge on **Windows, macOS, or L
 - **Over ADB after flashing:** Drop `.apk` files into `apks/` and run
   `python3 scripts/install-apks.py --host <car-thing-ip>` (or `python3 flash.py install-apks` in a
   release folder).
+- **Managing apps on the device:** Use **App manager** (not *Settings → Apps → App info*, which
+  expects WebView on AOSP Go `core_tiny`).
 
 ## Update
 

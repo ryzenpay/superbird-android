@@ -41,6 +41,7 @@ directly to the computer, not through a hub.
 
 import argparse
 import contextlib
+import ctypes.util
 import hashlib
 import io
 import json
@@ -118,6 +119,7 @@ VERIFY = 0x03000000   # U-Boot RAM buffer for reads (16 MiB)
 BLOCK = 16 * MIB
 RETRIES = 3
 MMC_TIMEOUT = 30000   # ms
+WAIT_TIMEOUT = 120    # seconds for USB unplug / reconnect waits (--wait-timeout)
 
 
 # What the tool has written so far. stop() adds the text that tells how to continue.
@@ -362,9 +364,13 @@ def prepare(images):
     if tmp.stat().st_size != manifest['image_size'] or sha256_file(tmp) != manifest['image_sha256']:
         stop(f'{manifest["image"]} is not the image of manifest.json (size or SHA-256)')
     add_files(tmp, manifest['files'], CACHE)
-    if sha256_file(tmp) != manifest['final_sha256']:
+    expected_base = manifest.get('base_final_sha256') or manifest['final_sha256']
+    if sha256_file(tmp) != expected_base:
         stop('the finished image does not have the SHA-256 of the release')
     tmp.replace(out)
+    if manifest.get('final_sha256') != expected_base:
+        manifest['final_sha256'] = expected_base
+        (images / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
     say(f'  work/system.raw: ready, SHA-256 of the release correct')
     return out, manifest
 
@@ -466,7 +472,8 @@ def wait_for_unplug():
     say()
     say('Disconnect the Car Thing now (unplug the USB cable).')
     absent = None
-    for i in range(480):
+    steps = max(1, int(WAIT_TIMEOUT / 0.25))
+    for i in range(steps):
         if usb_present():
             absent = None
         elif absent is None:
@@ -484,7 +491,8 @@ def wait_for_device(sbd, modes, text):
     say()
     say(text)
     hint = True
-    for i in range(240):
+    steps = max(1, int(WAIT_TIMEOUT / 0.5))
+    for i in range(steps):
         mode = sbd.find_device(silent=True)
         if mode in modes:
             return mode
@@ -1565,11 +1573,28 @@ def cmd_restore(args):
 HERE_IMAGES = HERE
 
 
+def check_libusb():
+    if ctypes.util.find_library('usb-1.0'):
+        return
+    for p in (
+        '/opt/homebrew/lib/libusb-1.0.dylib',
+        '/usr/local/lib/libusb-1.0.dylib',
+        '/usr/lib/x86_64-linux-gnu/libusb-1.0.so.0',
+        '/usr/lib/aarch64-linux-gnu/libusb-1.0.so.0',
+    ):
+        if os.path.exists(p):
+            return
+    hint = 'brew install libusb' if sys.platform == 'darwin' else 'sudo apt install libusb-1.0-0'
+    stop(f'libusb is not installed. Install it first ({hint}), then run this command again.')
+
+
 def main():
-    global HERE_IMAGES
+    global HERE_IMAGES, WAIT_TIMEOUT
     parser = argparse.ArgumentParser(description=f'{PRODUCT} flash tool for the Spotify Car Thing.')
     parser.add_argument('--images', type=Path, default=HERE,
                         help='folder with manifest.json, system.raw.xz, boot-area.img (default: here)')
+    parser.add_argument('--wait-timeout', type=int, default=WAIT_TIMEOUT,
+                        help='seconds to wait for USB unplug/reconnect (default: 120)')
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('install', help=f'install {PRODUCT}, or update it')
     p.add_argument('--no-full-backup', action='store_true',
@@ -1596,7 +1621,9 @@ def main():
              '"python3 flash.py terbium" and flash the resulting zip with https://terbium.app/.')
     args.images = args.images.resolve()
     HERE_IMAGES = args.images
+    WAIT_TIMEOUT = max(10, args.wait_timeout)
     if args.command in usb_commands:
+        check_libusb()
         bootstrap()
     {'install': cmd_install, 'restore': cmd_restore, 'prepare': cmd_prepare,
      'terbium': cmd_terbium, 'install-apks': cmd_install_apks,
